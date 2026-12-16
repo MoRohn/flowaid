@@ -21,13 +21,13 @@
     "clean": "rm -rf dist .turbo *.tsbuildinfo"
   },
   "dependencies": {
-    "@noble/hashes": "2.4.0"
+    "@noble/hashes": "2.5.0"
   },
   "devDependencies": {
     "@flowaid/config": "workspace:*",
-    "@types/node": "24.13.6",
+    "@types/node": "24.19.5",
     "eslint": "9.39.5",
     "typescript": "5.9.3",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   }
 }
