@@ -6,12 +6,12 @@ what to do when something goes wrong.
 
 ## Prerequisites
 
-| Tool    | Version                   | Install                                                                                    |
-| ------- | ------------------------- | ------------------------------------------------------------------------------------------ |
-| Node.js | 24 or newer (`.nvmrc`)    | [nodejs.org](https://nodejs.org) or `nvm install` in the repository                        |
-| pnpm    | 12.5.1 (`packageManager`) | `corepack enable && corepack prepare pnpm@12.5.1 --activate`                               |
-| Docker  | any recent version        | Runs the database. Or bring your own PostgreSQL 16 with pgvector and pass `--database-url` |
-| Git     | any recent version        | [git-scm.com](https://git-scm.com)                                                         |
+| Tool    | Version                    | Install                                                                                    |
+| ------- | -------------------------- | ------------------------------------------------------------------------------------------ |
+| Node.js | 24 or newer (`.nvmrc`)     | [nodejs.org](https://nodejs.org) or `nvm install` in the repository                        |
+| pnpm    | 12.30.1 (`packageManager`) | `corepack enable && corepack prepare pnpm@12.30.1 --activate`                              |
+| Docker  | any recent version         | Runs the database. Or bring your own PostgreSQL 16 with pgvector and pass `--database-url` |
+| Git     | any recent version         | [git-scm.com](https://git-scm.com)                                                         |
 
 The same on macOS and Windows (Docker Desktop on both); Linux works too.
 

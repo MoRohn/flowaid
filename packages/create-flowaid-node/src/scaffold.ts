@@ -150,7 +150,7 @@ export function scaffold(o: ScaffoldOptions): Record<string, string> {
       prepublishOnly: "npm run build && npm run manifest && npm test",
     },
     peerDependencies: { "@flowaid/node-sdk": SDK_RANGE },
-    dependencies: { zod: "^4.6.5" },
+    dependencies: { zod: "^4.6.7" },
     devDependencies: {
       "@flowaid/node-sdk": SDK_RANGE,
       tsx: "^4.23.0",

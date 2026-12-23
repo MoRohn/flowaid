@@ -362,7 +362,13 @@ describe("compose images and builds", () => {
       expect(dockerfile).toMatch(new RegExp(`^FROM \\S+ AS ${target}$`, "m"));
     }
     expect(dockerfile).toMatch(/^ARG NODE_IMAGE=node:24\.\d+\.\d+-alpine@sha256:[0-9a-f]{64}$/m);
-    expect(dockerfile).toMatch(/^ARG PNPM_VERSION=12\.5\.1$/m);
+    const { packageManager } = JSON.parse(
+      readFileSync(join(DOCKER_DIR, "../package.json"), "utf8"),
+    ) as { packageManager: string };
+    expect(packageManager).toMatch(/^pnpm@12\.\d+\.\d+$/);
+    expect(dockerfile.split("\n")).toContain(
+      `ARG PNPM_VERSION=${packageManager.slice("pnpm@".length)}`,
+    );
     expect(dockerfile).toContain("ENV FLOWAID_VENDOR_DIR=/opt/flowaid/vendor");
     expect(dockerfile).toContain("sha256sum *.tgz > SHA256SUMS");
     expect(dockerfile).toContain('ENTRYPOINT ["/sbin/tini", "--"]');

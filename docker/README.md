@@ -150,7 +150,7 @@ with a signed `PUT` and exits. `rustfs` refuses to start with an empty `S3_SECRE
 One multi-stage `node:24-alpine` Dockerfile (pinned by digest, `ARG NODE_IMAGE`) with three
 targets; compose selects them with `build.target`:
 
-1. `base`: `npm install -g pnpm@${PNPM_VERSION}` (`ARG PNPM_VERSION=12.5.1`).
+1. `base`: `npm install -g pnpm@${PNPM_VERSION}` (`ARG PNPM_VERSION=12.30.1`).
 2. `deps`: `pnpm fetch` from the lockfile alone (cached until it changes).
 3. `build`: `pnpm install --offline`, `turbo run build` for the three apps. Workspace packages
    export their compiled `dist` by default, so the pruned trees run with plain `node`.
