@@ -1,5 +1,14 @@
 # @flowaid/sandbox
 
+## 0.10.0
+
+### Patch Changes
+
+- Updated dependencies [d568cf6]
+- Updated dependencies [de06f2b]
+  - @flowaid/workflow-core@0.10.0
+  - @flowaid/shared@0.10.0
+
 ## 0.9.0
 
 ### Patch Changes
