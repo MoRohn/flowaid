@@ -122,10 +122,21 @@ jobs:
       - name: PostgreSQL with pgvector (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install --quiet postgresql@17 pgvector
+          # Homebrew's pgvector bottle only targets recent PostgreSQL majors. Build the
+          # same release as Windows and Compose against the server this job actually runs.
+          brew install --quiet postgresql@17
+          pg_bin="$(brew --prefix postgresql@17)/bin"
+          archive="$RUNNER_TEMP/pgvector-0.8.6.tar.gz"
+          curl -fsSL --retry 3 https://github.com/pgvector/pgvector/archive/refs/tags/v0.8.6.tar.gz -o "$archive"
+          echo "10bf9938906e5d643bbc4a7eea104b6f57ba4898e5b76b20e60484ea1d5a7f8f  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          make -C "$RUNNER_TEMP/pgvector-0.8.6" PG_CONFIG="$pg_bin/pg_config" OPTFLAGS="" install
+
           brew services start postgresql@17
-          for i in $(seq 1 30); do "$(brew --prefix postgresql@17)/bin/pg_isready" -q && break; sleep 1; done
-          "$(brew --prefix postgresql@17)/bin/createdb" flowaid
+          for i in $(seq 1 30); do "$pg_bin/pg_isready" -q && break; sleep 1; done
+          "$pg_bin/createdb" flowaid
+          # Fail here with the PostgreSQL error, leaving extension creation to the migration.
+          "$pg_bin/psql" -X -v ON_ERROR_STOP=1 -d flowaid -c 'BEGIN; CREATE EXTENSION vector; ROLLBACK;'
           echo "DATABASE_URL=postgres://$(whoami)@127.0.0.1:5432/flowaid" >> "$GITHUB_ENV"
 
       - name: Start, one instance, Quit, a killed launcher, orphans
