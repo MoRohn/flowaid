@@ -83,8 +83,15 @@ the API, the worker and the web app:
 - **The address.** Any `*.localhost` name reaches your own computer, so it needs no setup;
   `http://127.0.0.1:3000` works too. The API is on port 3001, and its reference is at
   <http://flowaid.localhost:3001/docs>.
-- **A busy port.** If another app already uses 3000, FlowAId moves to the next free port and
-  prints the address.
+- **Busy ports.** FlowAId checks again after the build. If another app took a default port,
+  FlowAId selects the next free one and reserves it until it starts that service. If a port
+  is taken during handoff, the launcher tries again, up to three attempts in total. It checks
+  the API directly and through the web app before opening the window. Use the addresses printed
+  at the end of startup.
+- **Ports owned by other services.** If a watchdog restarts another app or a tunnel forwards
+  traffic to a port, add `FLOWAID_RESERVED_PORTS=3000,8080` to `.env.local` with the ports to
+  protect. Both `pnpm preflight` and the launcher skip them even while idle. Explicit requests
+  for a reserved port fail.
 
 ## Options
 
@@ -110,9 +117,11 @@ the API, the worker and the web app:
 
 - **`Node.js … is older than the required >=24.0.0`**: run `nvm install` (it reads `.nvmrc`),
   then open a new terminal.
-- **`Web port …` or `API port … is already in use`**: a port you passed with `--port` or
-  `--api-port` is taken; stop the other app or pass another port. (Busy default ports are not an
-  error: `pnpm start` moves to the next free one.)
+- **A requested port is already in use.** Omit `--port`, `--api-port` or `--pageindex-port` to let
+  FlowAId choose a free port automatically. Explicit port numbers stay fixed.
+- **`web exited unexpectedly (0)`.** In development, FlowAId tries to restart Next.js once
+  at the same address while the API and worker keep running. If the port is now occupied or
+  the web server exits again, the launcher stops. Run `./flowaid` again to choose free ports.
 - **`no DATABASE_URL and the Docker daemon is not running`**: start Docker Desktop, or pass
   `--database-url`.
 - **`secret TYPESAFE_API_KEY is not bound in this environment`** when running: bind the

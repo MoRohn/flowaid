@@ -33,7 +33,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { parseArgs, parseEnv } from "node:util";
+import { parseArgs } from "node:util";
 
 import {
   DEFAULT_DOMAIN,
@@ -45,10 +45,16 @@ import {
   formatReport,
   hasFailures,
   isLoopbackBind,
+  isReadyResponse,
+  portCheckResult,
   probe,
+  readEnvFile,
+  localEnvironment,
+  reservedPorts,
   runPreflight,
   useColor,
   type CheckResult,
+  type PortCheckOptions,
 } from "./preflight.ts";
 import { startControl, platformName } from "./control.ts";
 import {
@@ -71,7 +77,7 @@ import {
   type InstanceProcess,
   type InstanceRecord,
 } from "./instance.ts";
-import { DEFAULT_API_PORT, DEFAULT_WEB_PORT, waitForPortsFree } from "./ports.ts";
+import { DEFAULT_API_PORT, DEFAULT_WEB_PORT, reservePort, waitForPortsFree } from "./ports.ts";
 
 const HELP = `Usage: ./flowaid [options]   (or: pnpm start [options])
 
@@ -98,7 +104,8 @@ Options
   -h, --help          Show this help
 
 Provider keys (TYPESAFE_API_KEY, OPENAI_API_KEY, …) and any other setting from .env.example are
-read from .env and .env.local. Generated local secrets live in .flowaid/dev.env.
+read from .env and .env.local. Set FLOWAID_RESERVED_PORTS to a comma-separated list of ports
+to leave for other services, even when idle. Generated local secrets live in .flowaid/dev.env.
 `;
 
 let parsed;
@@ -120,7 +127,7 @@ try {
       "skip-install": { type: "boolean", default: false },
       playground: { type: "boolean", default: false },
       pageindex: { type: "boolean", default: false },
-      "pageindex-port": { type: "string", default: "8765" },
+      "pageindex-port": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
     allowNegative: true,
@@ -144,6 +151,10 @@ function portOption(value: string, flag: string): number {
   return n;
 }
 const host = opts.host;
+const pageIndexRequested =
+  opts.pageindex && !opts.playground && opts["pageindex-port"] !== undefined
+    ? portOption(opts["pageindex-port"], "--pageindex-port")
+    : undefined;
 const webRequested =
   opts.port !== undefined
     ? portOption(opts.port, "--port")
@@ -223,10 +234,6 @@ async function mustRun(label: string, command: string, args: readonly string[]):
 }
 
 // ─── configuration ───────────────────────────────────────────────────────────────────────────
-
-function readEnvFile(path: string): Record<string, string> {
-  return existsSync(path) ? (parseEnv(readFileSync(path, "utf8")) as Record<string, string>) : {};
-}
 
 /** Local secrets, generated once and kept in .flowaid/dev.env (gitignored). */
 function localSecrets(): { values: Record<string, string>; created: boolean } {
@@ -390,6 +397,8 @@ async function ensureDockerDatabase(password: string): Promise<string> {
 /** each process runs under a guard (scripts/guard.ts), which ends its tree with the launcher */
 const guards: Guarded[] = [];
 let stopping = false;
+// Only during startup. A child can still lose the port between release() and its own listen().
+let startup: { conflict?: string } | undefined;
 /** run before the processes stop: close the app window, remove the icon, stop the control channel */
 const cleanups: (() => void)[] = [];
 
@@ -410,26 +419,50 @@ function start(
   cwd: string,
   env: NodeJS.ProcessEnv,
   /** ipc: stop gracefully on Windows with the flowaid:shutdown message (the API and worker) */
-  o: { ipc?: boolean } = {},
+  o: { ipc?: boolean; onCleanExit?: () => void; autoPort?: number } = {},
 ) {
   const g = spawnGuarded(command, args, { cwd, env, ipc: o.ipc === true && WINDOWS });
   const tag = paint(code, name.padEnd(6));
+  const attempt = startup;
   const pipe = (stream: NodeJS.ReadableStream, out: NodeJS.WriteStream) => {
     let rest = "";
     stream.on("data", (chunk: Buffer) => {
       const lines = (rest + chunk.toString()).split("\n");
       rest = lines.pop() ?? "";
-      for (const line of lines) if (line.trim()) out.write(`${tag} ${line}\n`);
+      for (const line of lines) {
+        if (line.trim()) out.write(`${tag} ${line}\n`);
+        // tsx watch stays alive after a failed bind, so waiting for its exit is insufficient.
+        if (
+          attempt &&
+          attempt === startup &&
+          o.autoPort &&
+          /EADDRINUSE|address already in use/i.test(line)
+        ) {
+          attempt.conflict ??= `${name} port ${o.autoPort}`;
+        }
+      }
     });
   };
   if (g.process.stdout) pipe(g.process.stdout, process.stdout);
   if (g.process.stderr) pipe(g.process.stderr, process.stderr);
-  g.process.once("exit", (exitCode) => {
+  g.process.once("exit", (exitCode, signal) => {
     if (stopping) return;
+    guards.splice(guards.indexOf(g), 1);
+    if (startup?.conflict) return;
+    if (exitCode === 0 && o.onCleanExit) {
+      if (instance) {
+        instance.processes = instance.processes.filter(
+          (p) => p.name !== name && p.name !== `${name} guard`,
+        );
+        writeInstance(INSTANCE, instance);
+      }
+      o.onCleanExit();
+      return;
+    }
     console.error(
-      `\n${paint(31, "✗")} ${name} exited (${exitCode ?? "signal"}); stopping the others.`,
+      `\n${paint(31, "✗")} ${name} exited (${exitCode ?? signal}); stopping the others.`,
     );
-    shutdown(exitCode ?? 1);
+    shutdown(exitCode || 1);
   });
   guards.push(g);
   if (g.process.pid !== undefined)
@@ -437,7 +470,7 @@ function start(
   // its own command line names its entry point (src/main.ts, dist/main.js, server.js, …)
   const match = args.find((a) => /(?:\.m?[jt]s|flowaid_pageindex)$/.test(a)) ?? command;
   void g.pid.then((pid) => {
-    if (pid !== null) recordProcess({ name, pid, match });
+    if (pid !== null && guards.includes(g)) recordProcess({ name, pid, match });
   });
   return g;
 }
@@ -482,10 +515,13 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", ...(WINDOWS ? ["SIGBREAK"] 
 
 async function waitFor(url: string, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline && !stopping) {
+  while (Date.now() < deadline && !stopping && !startup?.conflict) {
     try {
-      const res = await fetch(url);
-      if (res.ok) return true;
+      const res = await fetch(url, {
+        redirect: "error",
+        signal: AbortSignal.timeout(Math.max(1, Math.min(deadline - Date.now(), 30_000))),
+      });
+      if (await isReadyResponse(new URL(url).pathname, res)) return true;
     } catch {
       /* not up yet */
     }
@@ -536,27 +572,31 @@ if (!opts.playground) {
 }
 
 heading("Preflight");
-const fileEnv = { ...readEnvFile(join(ROOT, ".env")), ...readEnvFile(join(ROOT, ".env.local")) };
+const fileEnv = localEnvironment();
+const reserved = reservedPorts(fileEnv);
 const databaseUrl = opts["database-url"] ?? process.env.DATABASE_URL ?? fileEnv.DATABASE_URL;
 // a default port another app holds moves to the next free one; an explicit port must be free
-const webCheck = await checkPort(host, webRequested, {
+const pinnedPageIndex = pageIndexRequested ? [pageIndexRequested] : [];
+const webOptions: PortCheckOptions = {
+  reserved,
   name: opts.playground ? "Playground port" : "Web port",
   explicit: opts.port !== undefined,
-  avoid: opts.playground || opts.port !== undefined ? [] : [apiRequested],
+  avoid: [
+    ...(opts.playground || opts.port !== undefined ? [] : [apiRequested]),
+    ...pinnedPageIndex,
+  ],
+};
+const apiOptions = (webPort: number): PortCheckOptions => ({
+  reserved,
+  name: "API port",
+  flag: "--api-port",
+  explicit: opts["api-port"] !== undefined,
+  avoid: [webPort, ...pinnedPageIndex],
 });
-const apiCheck = opts.playground
-  ? null
-  : await checkPort(host, apiRequested, {
-      name: "API port",
-      flag: "--api-port",
-      explicit: opts["api-port"] !== undefined,
-      avoid: [webCheck.port],
-    });
-const webPort = webCheck.port;
-const apiPort = apiCheck?.port ?? apiRequested;
-const results: CheckResult[] = runPreflight({
-  ports: apiCheck ? [webCheck, apiCheck] : [webCheck],
-});
+const webCheck = await checkPort(host, webRequested, webOptions);
+const ports = [webCheck];
+if (!opts.playground) ports.push(await checkPort(host, apiRequested, apiOptions(webCheck.port)));
+const results: CheckResult[] = runPreflight({ ports });
 if (!opts.playground) {
   if (databaseUrl) {
     const i = results.findIndex((r) => r.name === "Docker");
@@ -572,12 +612,19 @@ if (!opts.playground) {
 }
 console.log(formatReport(results, color));
 if (hasFailures(results)) fail("Fix the items marked ✗ and run pnpm start again.");
-if (webPort !== webRequested)
-  warn(
-    `port ${webRequested} is in use (another app); FlowAId is on http://${browserHost}:${webPort} instead`,
-  );
-if (apiCheck && apiPort !== apiRequested)
-  warn(`port ${apiRequested} is in use (another app); the API is on port ${apiPort} instead`);
+
+async function reserve(bindHost: string, port: number, options: PortCheckOptions) {
+  const choice = await reservePort(bindHost, {
+    port,
+    explicit: options.explicit ?? true,
+    avoid: options.avoid,
+    reserved: options.reserved,
+  });
+  const row = portCheckResult(bindHost, choice, options);
+  if (!choice.ok) return fail(formatReport([row], color));
+  if (choice.fallback) warn(`${row.name}: ${row.detail}`);
+  return choice;
+}
 
 heading("Dependencies");
 const deps = results.find((r) => r.name === "Dependencies");
@@ -606,9 +653,12 @@ if (opts.playground) {
       "build:playground",
     ]);
   heading(opts.prod ? "Serve the production build" : "Start the dev server");
+  const ui = await reserve(host, webRequested, webOptions);
+  const webPort = ui.port;
   const UI_DIR = join(ROOT, "packages/ui");
   const url = `http://${browserHost}:${webPort}`;
   console.log(`${paint(32, "→")} ${paint(1, url)}   (Ctrl+C to stop)\n`);
+  ui.release();
   start(
     "ui",
     36,
@@ -628,7 +678,9 @@ if (opts.playground) {
     UI_DIR,
     process.env,
   );
-} else {
+} else await startLocalStack();
+
+async function startLocalStack() {
   heading("Configuration");
   const secrets = localSecrets();
   ok(
@@ -682,17 +734,67 @@ if (opts.playground) {
   }
 
   heading("Start");
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    startup = {};
+    await startServices(dbUrl, secrets, bindAuth, pageIndexPython);
+    if (stopping) return;
+    if (!startup.conflict) {
+      startup = undefined;
+      return;
+    }
+    // All children must agree on the new URLs. Drain the old processes before reselecting.
+    warn(`${startup.conflict} was taken during startup`);
+    for (const cleanup of cleanups.splice(0)) cleanup();
+    await Promise.all(
+      guards.map(
+        (g) =>
+          new Promise<void>((resolve) => {
+            g.process.once("exit", () => resolve());
+            g.stop();
+          }),
+      ),
+    );
+    if (stopping) return;
+  }
+  console.error("Could not secure free ports after three starts.");
+  finish(1);
+}
+
+async function startServices(
+  dbUrl: string,
+  secrets: ReturnType<typeof localSecrets>,
+  bindAuth: ReturnType<typeof authModeForBind>,
+  pageIndexPython: string | null,
+) {
   const data = join(ROOT, ".flowaid");
-  const pageIndexPort = portOption(opts["pageindex-port"], "--pageindex-port");
-  const pageIndexEnv: Record<string, string> = pageIndexPython
+  // Finalize all addresses together, before creating any URLs or child environments.
+  const webReservation = await reserve(host, webRequested, webOptions);
+  const webPort = webReservation.port;
+  const apiReservation = await reserve(host, apiRequested, apiOptions(webPort));
+  const apiPort = apiReservation.port;
+  const pageIndexReservation = pageIndexPython
+    ? await reserve("127.0.0.1", pageIndexRequested ?? 8765, {
+        reserved,
+        name: "PageIndex port",
+        flag: "--pageindex-port",
+        explicit: pageIndexRequested !== undefined,
+        avoid: [webPort, apiPort],
+      })
+    : null;
+  cleanups.push(webReservation.release, apiReservation.release);
+  if (pageIndexReservation) cleanups.push(pageIndexReservation.release);
+  const pageIndexEnv: Record<string, string> = pageIndexReservation
     ? {
-        FLOWAID_PAGEINDEX_URL: `http://127.0.0.1:${pageIndexPort}`,
+        FLOWAID_PAGEINDEX_URL: `http://127.0.0.1:${pageIndexReservation.port}`,
         FLOWAID_PAGEINDEX_TOKEN: pageIndexToken(secrets.values),
       }
     : {};
   mkdirSync(join(data, "keys"), { recursive: true });
   const apiUrl = `http://${browserHost}:${apiPort}`;
   const webUrl = `http://${browserHost}:${webPort}`;
+  // A copied .env.example should follow the chosen ports. Preserve custom public URLs.
+  const publicUrl = (configured: string | undefined, defaultPort: number, selected: string) =>
+    !configured || configured === `http://${DEFAULT_DOMAIN}:${defaultPort}` ? selected : configured;
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     ...fileEnv,
@@ -706,11 +808,11 @@ if (opts.playground) {
     FLOWAID_JWT_KEYS_DIR: join(data, "keys"),
     // plain http on this machine: cookies without Secure
     FLOWAID_ALLOW_INSECURE_HTTP: "true",
-    FLOWAID_BASE_URL: fileEnv.FLOWAID_BASE_URL ?? apiUrl,
-    FLOWAID_WEB_URL: fileEnv.FLOWAID_WEB_URL ?? webUrl,
+    FLOWAID_BASE_URL: publicUrl(fileEnv.FLOWAID_BASE_URL, DEFAULT_API_PORT, apiUrl),
+    FLOWAID_WEB_URL: publicUrl(fileEnv.FLOWAID_WEB_URL, DEFAULT_WEB_PORT, webUrl),
     FLOWAID_API_INTERNAL_URL: `http://127.0.0.1:${apiPort}`,
     // the browser reaches the API through the web app's proxy; direct calls come from here
-    CORS_ORIGINS: fileEnv.CORS_ORIGINS ?? webUrl,
+    CORS_ORIGINS: publicUrl(fileEnv.CORS_ORIGINS, DEFAULT_WEB_PORT, webUrl),
     // the web app's proxy runs on this machine: trust its X-Forwarded-For (rate limits, audit)
     FLOWAID_TRUST_PROXY: fileEnv.FLOWAID_TRUST_PROXY ?? "loopback",
     ...("mode" in bindAuth && bindAuth.mode ? { FLOWAID_AUTH_MODE: bindAuth.mode } : {}),
@@ -784,17 +886,29 @@ if (opts.playground) {
   };
   writeInstance(INSTANCE, instance);
 
-  if (pageIndexPython) {
+  if (pageIndexPython && pageIndexReservation) {
+    const pageIndexPort = pageIndexReservation.port;
     // only what the service needs: never the master key, database or provider keys
-    start("pidx", 35, pageIndexPython, ["-m", "flowaid_pageindex"], PAGEINDEX_DIR, {
-      PATH: process.env.PATH ?? "",
-      HOME: process.env.HOME ?? "",
-      FLOWAID_PAGEINDEX_TOKEN: pageIndexEnv.FLOWAID_PAGEINDEX_TOKEN ?? "",
-      FLOWAID_PAGEINDEX_HOST: "127.0.0.1",
-      FLOWAID_PAGEINDEX_PORT: String(pageIndexPort),
-      FLOWAID_PAGEINDEX_DATA_DIR: join(data, "pageindex"),
-    });
-    if (!(await waitFor(`http://127.0.0.1:${pageIndexPort}/readyz`, 60_000)))
+    pageIndexReservation.release();
+    start(
+      "pidx",
+      35,
+      pageIndexPython,
+      ["-m", "flowaid_pageindex"],
+      PAGEINDEX_DIR,
+      {
+        PATH: process.env.PATH ?? "",
+        HOME: process.env.HOME ?? "",
+        FLOWAID_PAGEINDEX_TOKEN: pageIndexEnv.FLOWAID_PAGEINDEX_TOKEN ?? "",
+        FLOWAID_PAGEINDEX_HOST: "127.0.0.1",
+        FLOWAID_PAGEINDEX_PORT: String(pageIndexPort),
+        FLOWAID_PAGEINDEX_DATA_DIR: join(data, "pageindex"),
+      },
+      { autoPort: pageIndexRequested === undefined ? pageIndexPort : undefined },
+    );
+    const pageIndexReady = await waitFor(`http://127.0.0.1:${pageIndexPort}/readyz`, 60_000);
+    if (stopping || startup?.conflict) return;
+    if (!pageIndexReady)
       fail("the PageIndex service did not become ready (see the pidx lines above)");
     ok(`PageIndex service ready on http://127.0.0.1:${pageIndexPort}`);
   }
@@ -815,6 +929,7 @@ if (opts.playground) {
             ],
           ];
   const [apiCmd, apiArgs] = nodeApp("apps/api");
+  apiReservation.release();
   start(
     "api",
     34,
@@ -828,46 +943,66 @@ if (opts.playground) {
       FLOWAID_LAUNCHER_URL: control.url,
       FLOWAID_LAUNCHER_TOKEN: launcherToken,
     },
-    { ipc: true },
+    { ipc: true, autoPort: opts["api-port"] === undefined ? apiPort : undefined },
   );
-  if (!(await waitFor(`http://127.0.0.1:${apiPort}/v1/ready`, 120_000)))
-    fail("the API did not become ready (see the api lines above)");
+  const apiReady = await waitFor(`http://127.0.0.1:${apiPort}/v1/ready`, 120_000);
+  if (stopping || startup?.conflict) return;
+  if (!apiReady) fail("the API did not become ready (see the api lines above)");
   ok(`API ready on ${apiUrl}`);
-  const [workerCmd, workerArgs] = nodeApp("apps/worker");
-  start("worker", 33, workerCmd, workerArgs, worker, env, { ipc: true });
+  const standalone = join(web, ".next/standalone/apps/web");
   if (opts.prod) {
     // the standalone server is what the Docker image runs; it serves static files from beside it
-    const standalone = join(web, ".next/standalone/apps/web");
     cpSync(join(web, ".next/static"), join(standalone, ".next/static"), { recursive: true });
     cpSync(join(web, "public"), join(standalone, "public"), { recursive: true });
-    start("web", 36, process.execPath, ["server.js"], standalone, {
-      ...env,
-      PORT: String(webPort),
-      HOSTNAME: host,
-    });
-  } else
-    start(
-      "web",
-      36,
-      process.execPath,
-      [
+  }
+  const webArgs = opts.prod
+    ? ["server.js"]
+    : [
         pkgBin("apps/web", "next", "dist/bin/next"),
         "dev",
         "--port",
         String(webPort),
         "--hostname",
         host,
-      ],
-      web,
-      {
-        ...env,
-        PORT: String(webPort),
-        // the web app's proxy reads its bind address from here (src/server/proxy.ts)
-        HOSTNAME: host,
-      },
-    );
-  if (!(await waitFor(`http://127.0.0.1:${webPort}/login`, 180_000)))
-    fail("the web app did not start (see the web lines above)");
+      ];
+  const webEnv = { ...env, PORT: String(webPort), HOSTNAME: host };
+  const startWeb = (onCleanExit?: () => void) =>
+    start("web", 36, process.execPath, webArgs, opts.prod ? standalone : web, webEnv, {
+      onCleanExit,
+      autoPort: opts.port === undefined ? webPort : undefined,
+    });
+  const webReady = async () =>
+    (await waitFor(`http://127.0.0.1:${webPort}/login`, 180_000)) &&
+    (await waitFor(`http://127.0.0.1:${webPort}/v1/ready`, 60_000));
+
+  // Next dev can exit with code 0 without a Quit request. Keep the API, worker and browser
+  // origin intact. Only the first server gets this callback, so a repeated exit cannot loop.
+  const recoverWeb = async () => {
+    warn(`web exited unexpectedly (0); retrying once at ${webUrl}`);
+    const free = await waitForPortsFree(host, [webPort], 3000);
+    if (stopping || startup?.conflict) return;
+    if (!free) {
+      console.error(`Web port ${webPort} is now in use. Restart FlowAId to select a free port.`);
+      shutdown(1);
+      return;
+    }
+    startWeb();
+    // Before the initial startup completes, its own readiness loop is still waiting.
+    if (startup) return;
+    if (await webReady()) ok(`web app ready again at ${webUrl}`);
+    else if (!stopping) {
+      console.error("The web app did not recover (see the web lines above).");
+      shutdown(1);
+    }
+  };
+  webReservation.release();
+  startWeb(opts.prod ? undefined : () => void recoverWeb());
+  const ready = await webReady();
+  if (stopping || startup?.conflict) return;
+  if (!ready) fail("the web app or its API proxy did not start (see the web lines above)");
+  // Do not consume queued work until all listeners have successfully bound.
+  const [workerCmd, workerArgs] = nodeApp("apps/worker");
+  start("worker", 33, workerCmd, workerArgs, worker, env, { ipc: true });
 
   console.log(`\n${paint(32, "→")} ${paint(1, webUrl)}   (Quit FlowAId in the app, or Ctrl+C)`);
   // local mode (loopback URLs, the default): this computer opens the app without signing in

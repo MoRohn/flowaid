@@ -104,6 +104,7 @@ async function ready(l: Launch, label: string): Promise<Rec> {
     if (
       rec &&
       rec.pid === l.child.pid &&
+      rec.processes.some((p) => p.name === "worker") &&
       l.output().includes("(Quit FlowAId in the app, or Ctrl+C)") &&
       (await ok200(`${loopback(rec.apiUrl)}/v1/ready`)) &&
       (await ok200(`${loopback(rec.webUrl)}/login`))
@@ -230,6 +231,26 @@ if (secondCode !== 0 || !second.output().includes("FlowAId is already running"))
   fail(`the second launch did not defer to the running FlowAId (exit ${String(secondCode)})`);
 if (readRec()?.pid !== first.child.pid) fail("the second launch replaced the record");
 ok("the second launch found the running FlowAId and left it alone");
+
+// On Unix, next dev handles SIGTERM by exiting cleanly. Only its server should be replaced.
+if (!WINDOWS && !extra.includes("--prod")) {
+  const pidOf = (r: Rec, name: string) => r.processes.find((p) => p.name === name)?.pid;
+  const web = pidOf(rec, "web");
+  if (!web) fail("missing web process");
+  process.kill(web, "SIGTERM");
+  const deadline = Date.now() + 120_000;
+  while (!first.output().includes("web app ready again")) {
+    if (Date.now() >= deadline || first.child.exitCode !== null) fail("web did not recover");
+    await sleep(500);
+  }
+  const recovered = await ready(first, "web recovery");
+  if (recovered.webUrl !== rec.webUrl || pidOf(recovered, "web") === web)
+    fail("expected a new web process at the original address");
+  for (const name of ["api", "worker"])
+    if (pidOf(recovered, name) !== pidOf(rec, name)) fail(`web recovery restarted ${name}`);
+  rec = recovered;
+  ok("web recovered at the same address without restarting the API or worker");
+}
 
 step("2. Quit FlowAId from the app");
 const api = await signIn(rec);

@@ -14,6 +14,8 @@ import {
   checkPort,
   formatReport,
   hasFailures,
+  localEnvironment,
+  reservedPorts,
   runPreflight,
   useColor,
 } from "./preflight.ts";
@@ -29,8 +31,10 @@ const { values } = parseArgs({
 });
 
 const host = values.host;
+const reserved = reservedPorts(localEnvironment());
 const apiRequested = Number(values["api-port"] ?? DEFAULT_API_PORT);
 const web = await checkPort(host, Number(values.port ?? DEFAULT_WEB_PORT), {
+  reserved,
   explicit: values.port !== undefined,
   avoid: values.port === undefined ? [apiRequested] : [],
 });

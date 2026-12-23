@@ -7,10 +7,31 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseEnv } from "node:util";
 
 import { choosePort, portIsFree, type PortChoice } from "./ports.ts";
 
 export const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+
+export function readEnvFile(path: string): Record<string, string> {
+  return existsSync(path) ? (parseEnv(readFileSync(path, "utf8")) as Record<string, string>) : {};
+}
+
+export function localEnvironment() {
+  return { ...readEnvFile(join(ROOT, ".env")), ...readEnvFile(join(ROOT, ".env.local")) };
+}
+
+/** Leave ports owned by intermittent services or public tunnels alone, even between restarts. */
+export function reservedPorts(env: Record<string, string>): number[] {
+  const value = env.FLOWAID_RESERVED_PORTS;
+  if (!value?.trim()) return [];
+  const ports = value.split(",").map(Number);
+  if (ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535))
+    throw new Error(
+      "FLOWAID_RESERVED_PORTS must be a comma-separated list of ports from 1 to 65535.",
+    );
+  return ports;
+}
 
 /** The interface `pnpm start` binds unless told otherwise: this computer only. */
 export const DEFAULT_HOST = "127.0.0.1";
@@ -170,6 +191,25 @@ export function checkDependencies(root: string = ROOT): CheckResult {
 
 export { portIsFree };
 
+/** Another app can return 200 for any path. Check the API contract directly and via Next. */
+export async function isReadyResponse(path: string, res: Response): Promise<boolean> {
+  if (!res.ok || path === "/login") {
+    await res.body?.cancel();
+    return res.ok;
+  }
+  try {
+    const body = (await res.json()) as {
+      status?: string;
+      checks?: { database?: string };
+      ready?: boolean;
+    };
+    if (path === "/readyz") return body.ready === true;
+    return path === "/v1/ready" && body.status === "ready" && body.checks?.database === "ok";
+  } catch {
+    return false;
+  }
+}
+
 export interface PortCheckOptions {
   /** Row name in the report. */
   name?: string;
@@ -177,6 +217,7 @@ export interface PortCheckOptions {
   flag?: string;
   /** Passed by the user: a busy port fails instead of falling back to the next free one. */
   explicit?: boolean;
+  reserved?: readonly number[];
   /** Ports a fallback must skip. */
   avoid?: readonly number[];
 }
@@ -185,8 +226,14 @@ export interface PortCheckOptions {
 export function portCheckResult(
   host: string,
   choice: PortChoice,
-  { name = "Web port", flag = "--port" }: Pick<PortCheckOptions, "name" | "flag"> = {},
+  { name = "Web port", flag = "--port", reserved }: PortCheckOptions = {},
 ): CheckResult {
+  if (reserved?.includes(choice.requested) && (choice.ok || choice.reason === "in-use")) {
+    const detail = `${host}:${choice.requested} is reserved by FLOWAID_RESERVED_PORTS`;
+    if (choice.ok)
+      return { name, status: "info", detail: `${detail}; using ${choice.port} instead` };
+    return { name, status: "fail", detail, fix: `pass another ${flag} or omit it` };
+  }
   if (choice.ok && !choice.fallback)
     return { name, status: "ok", detail: `${host}:${choice.port} is free` };
   if (choice.ok)
@@ -213,7 +260,7 @@ export async function checkPort(
   options: PortCheckOptions = {},
 ): Promise<CheckResult & { port: number }> {
   const choice = await choosePort(
-    { port, explicit: options.explicit ?? true, avoid: options.avoid ?? [] },
+    { port, explicit: options.explicit ?? true, avoid: options.avoid, reserved: options.reserved },
     (p) => portIsFree(host, p),
   );
   return { ...portCheckResult(host, choice, options), port: choice.ok ? choice.port : port };

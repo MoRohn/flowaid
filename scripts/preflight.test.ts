@@ -15,9 +15,11 @@ import {
   compareVersions,
   formatReport,
   hasFailures,
+  isReadyResponse,
   minimumFromRange,
   parseVersion,
   readManifest,
+  reservedPorts,
 } from "./preflight.ts";
 
 describe("versions", () => {
@@ -187,5 +189,29 @@ describe("authModeForBind", () => {
     expect(authModeForBind("192.168.1.5", "auto")).toEqual({ mode: "password", forced: true });
     expect(authModeForBind("0.0.0.0", "password")).toEqual({ mode: "password", forced: false });
     expect(authModeForBind("0.0.0.0", "local")).toHaveProperty("error");
+  });
+});
+
+describe("launcher reservations", () => {
+  it("skips idle reserved ports and explains an explicit conflict", async () => {
+    const reserved = reservedPorts({ FLOWAID_RESERVED_PORTS: "3000, 3002" });
+    expect(reserved).toEqual([3000, 3002]);
+    expect(await checkPort("127.0.0.1", 3000, { reserved })).toMatchObject({
+      status: "fail",
+      detail: "127.0.0.1:3000 is reserved by FLOWAID_RESERVED_PORTS",
+    });
+    expect(reservedPorts({})).toEqual([]);
+    expect(() => reservedPorts({ FLOWAID_RESERVED_PORTS: "0,65536" })).toThrow(/RESERVED_PORTS/);
+  });
+});
+
+describe("launcher readiness", () => {
+  it("rejects a generic HTTP 200 from a different service", async () => {
+    expect(await isReadyResponse("/v1/ready", new Response("hello"))).toBe(false);
+    expect(await isReadyResponse("/v1/ready", Response.json({ status: "ready" }))).toBe(false);
+    const body = { status: "ready", checks: { database: "ok" } };
+    expect(await isReadyResponse("/v1/ready", Response.json(body, { status: 503 }))).toBe(false);
+    expect(await isReadyResponse("/v1/ready", Response.json(body))).toBe(true);
+    expect(await isReadyResponse("/readyz", Response.json({ ready: true }))).toBe(true);
   });
 });

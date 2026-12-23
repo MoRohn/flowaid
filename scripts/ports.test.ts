@@ -7,6 +7,7 @@ import {
   DEFAULT_WEB_PORT,
   choosePort,
   portIsFree,
+  reservePort,
   waitForPortsFree,
 } from "./ports.ts";
 
@@ -43,6 +44,18 @@ describe("choosePort", () => {
     expect(
       await choosePort({ port: 3001, explicit: false, avoid: [3002] }, taken(3000, 3001)),
     ).toMatchObject({ ok: true, port: 3003, fallback: true });
+  });
+
+  it("never probes a reserved port, even when the other service is offline", async () => {
+    const tried: number[] = [];
+    const free = (port: number) => {
+      tried.push(port);
+      return Promise.resolve(true);
+    };
+    const request = { port: 3000, reserved: [3000, 3002], avoid: [3001] };
+    expect(await choosePort({ ...request, explicit: true }, free)).toMatchObject({ ok: false });
+    expect(await choosePort({ ...request, explicit: false }, free)).toMatchObject({ port: 3003 });
+    expect(tried).toEqual([3003]);
   });
 
   it("never swaps an explicit port for another", async () => {
@@ -116,5 +129,35 @@ describe("waitForPortsFree", () => {
     expect(await waitForPortsFree("127.0.0.1", [port], 300)).toBe(false);
     setTimeout(() => server.close(), 200);
     expect(await waitForPortsFree("127.0.0.1", [port], 5000)).toBe(true);
+  });
+});
+
+describe("reservePort", () => {
+  it("handles a port taken after preflight and holds the replacement until handoff", async () => {
+    const host = "127.0.0.1";
+    const other = createServer();
+    await new Promise<void>((resolve) => other.listen(0, host, resolve));
+    const port = (other.address() as { port: number }).port;
+    try {
+      expect(await reservePort(host, { port, explicit: true })).toMatchObject({
+        ok: false,
+        reason: "in-use",
+      });
+      const web = await reservePort(host, { port, explicit: false, avoid: [port + 1] });
+      if (!web.ok) throw new Error("no fallback port");
+      try {
+        expect(web.port).toBeGreaterThan(port + 1);
+        expect(await portIsFree(host, web.port)).toBe(false);
+        expect(await reservePort(host, { port: web.port, explicit: true })).toMatchObject({
+          ok: false,
+        });
+      } finally {
+        web.release();
+      }
+      expect(await portIsFree(host, web.port)).toBe(true);
+      expect(other.listening).toBe(true);
+    } finally {
+      other.close();
+    }
   });
 });

@@ -4,7 +4,7 @@
  * by another app the next free one is used instead; a port someone asked for explicitly is never
  * swapped for another. Runs on plain Node: only `node:` built-ins and erasable TypeScript.
  */
-import { connect, createServer } from "node:net";
+import { connect, createServer, type Server } from "node:net";
 
 /** The web app: the address in the browser. */
 export const DEFAULT_WEB_PORT = 3000;
@@ -14,13 +14,12 @@ const MAX_PORT = 65_535;
 /** How many ports above a busy default are tried before giving up. */
 const ATTEMPTS = 50;
 
-function canListen(host: string, port: number): Promise<boolean> {
+function bind(host: string, port: number): Promise<Server | null> {
   return new Promise((resolve) => {
-    const server = createServer();
-    server.once("error", () => resolve(false));
-    server.listen({ host, port, exclusive: true }, () => {
-      server.close(() => resolve(true));
-    });
+    // A client trying the URL early must not keep the reservation open during handoff.
+    const server = createServer((socket) => socket.destroy());
+    server.once("error", () => resolve(null));
+    server.listen({ host, port, exclusive: true }, () => resolve(server));
   });
 }
 
@@ -45,7 +44,9 @@ function answers(host: string, port: number): Promise<boolean> {
  * loopback addresses must also be silent.
  */
 export async function portIsFree(host: string, port: number): Promise<boolean> {
-  if (!(await canListen(host, port))) return false;
+  const server = await bind(host, port);
+  if (!server) return false;
+  server.close();
   const local = host === "0.0.0.0" || host === "::" || host === "localhost" || /^127\./.test(host);
   const probes = local || host === "::1" ? ["127.0.0.1", "::1"] : [host];
   const heard = await Promise.all(probes.map((h) => answers(h, port)));
@@ -75,6 +76,8 @@ export interface PortRequest {
   port: number;
   /** Passed by the user (`--port 3000`): used as is or not at all. */
   explicit: boolean;
+  /** Never bind or even probe these ports, including when explicitly requested. */
+  reserved?: readonly number[];
   /** Ports a fallback must skip, such as the one the API is about to take. */
   avoid?: readonly number[];
 }
@@ -92,7 +95,7 @@ export async function choosePort(
   isFree: (port: number) => Promise<boolean>,
 ): Promise<PortChoice> {
   const requested = request.port;
-  const avoid = new Set(request.avoid ?? []);
+  const avoid = new Set([...(request.avoid ?? []), ...(request.reserved ?? [])]);
   if (!avoid.has(requested) && (await isFree(requested)))
     return { ok: true, port: requested, requested, fallback: false };
   if (request.explicit) return { ok: false, requested, reason: "in-use" };
@@ -103,4 +106,25 @@ export async function choosePort(
     if (await isFree(port)) return { ok: true, port, requested, fallback: true };
   }
   return { ok: false, requested, reason: "exhausted" };
+}
+
+/**
+ * Preflight is advisory. Choose again after the build and hold the actual socket until the
+ * service is about to start. A lost bind race is another busy candidate for choosePort.
+ */
+export async function reservePort(host: string, request: PortRequest) {
+  let held: Server | null = null;
+  const choice = await choosePort(request, async (port) => {
+    if (!(await portIsFree(host, port))) return false;
+    held = await bind(host, port);
+    return held !== null;
+  });
+  if (!choice.ok) return choice;
+  return {
+    ...choice,
+    release: () => {
+      held?.close();
+      held = null;
+    },
+  };
 }
